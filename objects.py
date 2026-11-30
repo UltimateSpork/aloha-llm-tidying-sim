@@ -55,64 +55,63 @@ def make_object(parts, height, radius, rgba, desc, density=600.0,
 
 OBJECT_SPECS = {
     "red_block": make_object(
-        [part("box", (0.025, 0.025, 0.025), (0, 0, 0.025))],
-        height=0.05, radius=0.025, rgba=(0.85, 0.10, 0.10, 1), density=640,
+        [part("box", (0.020, 0.020, 0.020), (0, 0, 0.020))],
+        height=0.04, radius=0.020, rgba=(0.85, 0.10, 0.10, 1), density=640,
         desc="a small red cube"),
 
     "blue_ball": make_object(
-        [part("sphere", (0.03,), (0, 0, 0.03))],
-        height=0.06, radius=0.03, rgba=(0.15, 0.30, 0.90, 1), density=530,
-        friction=(0.8, 0.02, 0.02), damping=0.6, view_frac=0.5,
+        [part("sphere", (0.024,), (0, 0, 0.024))],
+        height=0.048, radius=0.024, rgba=(0.15, 0.30, 0.90, 1), density=530,
+        friction=(1.5, 0.005, 0.0001), damping=0.6, view_frac=0.5,
         desc="a blue ball"),
 
     # Stepped pyramid: three stacked boxes.
     "orange_pyramid": make_object(
-        [part("box", (0.035, 0.035, 0.0075), (0, 0, 0.0075)),
-         part("box", (0.025, 0.025, 0.0075), (0, 0, 0.0225)),
-         part("box", (0.015, 0.015, 0.0075), (0, 0, 0.0375))],
-        height=0.045, radius=0.05, rgba=hue_rgba(30),
+        [part("box", (0.028, 0.028, 0.006), (0, 0, 0.006)),
+         part("box", (0.020, 0.020, 0.006), (0, 0, 0.018)),
+         part("box", (0.012, 0.012, 0.006), (0, 0, 0.030))],
+        height=0.036, radius=0.040, rgba=hue_rgba(30),
         desc="an orange stepped pyramid made of three stacked square slabs"),
 
     # T-shaped block.
     "yellow_tee": make_object(
-        [part("box", (0.035, 0.0125, 0.0175), (0, 0.0137, 0.0175)),
-         part("box", (0.0125, 0.0225, 0.0175), (0, -0.0213, 0.0175))],
-        height=0.035, radius=0.045, rgba=hue_rgba(58),
+        [part("box", (0.028, 0.010, 0.014), (0, 0.0110, 0.014)),
+         part("box", (0.010, 0.018, 0.014), (0, -0.0170, 0.014))],
+        height=0.028, radius=0.036, rgba=hue_rgba(58),
         desc="a yellow T-shaped block"),
 
     # L-shaped bracket.
     "lime_bracket": make_object(
-        [part("box", (0.03, 0.0125, 0.02), (0.006, -0.011, 0.02)),
-         part("box", (0.0125, 0.0175, 0.02), (-0.0115, 0.019, 0.02))],
-        height=0.04, radius=0.045, rgba=hue_rgba(90),
+        [part("box", (0.024, 0.010, 0.016), (0.0048, -0.0088, 0.016)),
+         part("box", (0.010, 0.014, 0.016), (-0.0092, 0.0152, 0.016))],
+        height=0.032, radius=0.036, rgba=hue_rgba(90),
         desc="a light-green L-shaped bracket"),
 
     # Mug: cylinder body with a C-shaped handle (hole in the middle -> non-convex).
     "cyan_mug": make_object(
-        [part("cylinder", (0.028, 0.025), (-0.006, 0, 0.025)),
-         part("box", (0.012, 0.004, 0.004), (0.034, 0, 0.040)),
-         part("box", (0.012, 0.004, 0.004), (0.034, 0, 0.012)),
-         part("box", (0.004, 0.004, 0.016), (0.042, 0, 0.026))],
-        height=0.05, radius=0.047, rgba=hue_rgba(185),
+        [part("cylinder", (0.0224, 0.020), (-0.0048, 0, 0.020)),
+         part("box", (0.0096, 0.0032, 0.0032), (0.0272, 0, 0.032)),
+         part("box", (0.0096, 0.0032, 0.0032), (0.0272, 0, 0.0096)),
+         part("box", (0.0032, 0.0032, 0.0128), (0.0336, 0, 0.0208))],
+        height=0.04, radius=0.0376, rgba=hue_rgba(185),
         desc="a cyan mug with a handle on one side"),
 
     # Dumbbell: two spheres joined by a capsule bar lying along x.
     "purple_dumbbell": make_object(
-        [part("sphere", (0.022,), (-0.032, 0, 0.022)),
-         part("sphere", (0.022,), (0.032, 0, 0.022)),
-         part("capsule", (0.008, 0.032), (0, 0, 0.022), euler=(0, 90, 0))],
-        height=0.044, radius=0.054, rgba=hue_rgba(275), view_frac=0.5,
+        [part("sphere", (0.0176,), (-0.0256, 0, 0.0176)),
+         part("sphere", (0.0176,), (0.0256, 0, 0.0176)),
+         part("capsule", (0.0064, 0.0256), (0, 0, 0.0176), euler=(0, 90, 0))],
+        height=0.0352, radius=0.0432, rgba=hue_rgba(275), view_frac=0.5,
         friction=(0.9, 0.01, 0.005),
         desc="a purple dumbbell: two balls joined by a bar"),
 
     # Plus sign: two crossed boxes.
     "magenta_cross": make_object(
-        [part("box", (0.035, 0.0125, 0.0175), (0, 0, 0.0175)),
-         part("box", (0.0125, 0.035, 0.0175), (0, 0, 0.0175))],
-        height=0.035, radius=0.04, rgba=hue_rgba(325),
+        [part("box", (0.028, 0.010, 0.014), (0, 0, 0.014)),
+         part("box", (0.010, 0.028, 0.014), (0, 0, 0.014))],
+        height=0.028, radius=0.032, rgba=hue_rgba(325),
         desc="a magenta plus-shaped cross"),
 }
-
 
 def add_to_spec(spec, name):
     """Add one catalog object to an MjSpec as a free body, starting in the parking area."""

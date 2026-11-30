@@ -148,9 +148,10 @@ def _rgb_to_hsv(rgb):
 def plane_z(name):
     """Top/center height of an object used for pixel-to-world ray intersection."""
     cfg = pa.OBJECT_SPECS[name]
-    extra = cfg["half"][2] if cfg["shape"] == "box" else 0.0
+    half = cfg.get("half")
+    shape = cfg.get("shape", "box" if isinstance(half, (list, tuple)) and len(half) >= 3 else "other")
+    extra = float(half[2]) if shape == "box" and isinstance(half, (list, tuple)) and len(half) >= 3 else 0.0
     return pa.object_rest_z(name) + extra
-
 
 def table_mask(cam_info):
     """Boolean mask covering the table surface plus a small margin."""

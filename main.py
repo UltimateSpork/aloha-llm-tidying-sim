@@ -23,7 +23,6 @@ MIN_OBJECTS = int(os.environ.get("MIN_OBJECTS", "2"))           # how many objec
 MAX_OBJECTS = int(os.environ.get("MAX_OBJECTS", "4"))
 RANDOM_YAW = os.environ.get("RANDOM_YAW", "1") != "0"           # random rotation about the vertical axis
 
-
 # Environment Setup
 
 def add_object(spec, name):
@@ -342,6 +341,7 @@ def make_sim(model, data, amap):
         "after_perception": None,
         "last_image": None,
         "grasped": {},                     # {arm: object} what each arm last tried to pick up
+        "grip_latch": {}, 
     }
 
 
@@ -450,6 +450,15 @@ def interpolate(start, keyframe, alpha):
     i = min(int(s), len(points) - 2)
     return points[i] + (points[i + 1] - points[i]) * (s - i)
 
+def hold_gripper_in_place(sim, side):
+    """Freeze the gripper at its current width (called when the arm reaches the bin)."""
+    arm = sim["amap"][side]
+    a = arm["grip_act"]
+    lo = sim["amap"]["lo"][a]
+    finger = float(sim["data"].qpos[arm["grip_qpos_adr"]])
+    cmd = max(lo, finger - pa.GRIP_LATCH_MARGIN)
+    sim["grip_latch"][side] = cmd
+    sim["data"].ctrl[a] = cmd       # write it now: nothing updates ctrl while the sim is idle
 
 def step_motion(sim):
     """Called once per physics step while moving: set data.ctrl for this step."""
@@ -463,8 +472,11 @@ def step_motion(sim):
     if alpha >= 1.0:  # keyframe finished
         sim["start_ctrl"] = keyframe["ctrl"].copy()
         sim["t"] = 0.0
+        if keyframe["label"].endswith("carry to bin"):
+            hold_gripper_in_place(sim, keyframe["label"].split(":")[0])
         if len(sim["keyframes"]) > 0:
             sim["current"] = sim["keyframes"].pop(0)
+        
         else:
             sim["current"] = None
             sim["belief_stale"] = True      # something moved: what we last saw is out of date
