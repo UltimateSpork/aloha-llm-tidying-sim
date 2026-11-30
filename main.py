@@ -1,3 +1,4 @@
+import os
 import queue
 import sys
 import threading
@@ -10,33 +11,30 @@ import numpy as np
 
 import planner_actuators as pa
 import llm as op
+import agent as ag
+import vision as vis
+import objects as objs
 
 MAX_AUTO_RETRIES = 2
 PROMPT = "> "
-
+RANDOMIZE = os.environ.get("RANDOMIZE_OBJECTS", "1") != "0"     # random start layout
+SEED = os.environ.get("SIM_SEED")                                # fix it for repeatable layouts
+MIN_OBJECTS = int(os.environ.get("MIN_OBJECTS", "2"))           # how many objects appear on each reset
+MAX_OBJECTS = int(os.environ.get("MAX_OBJECTS", "4"))
+RANDOM_YAW = os.environ.get("RANDOM_YAW", "1") != "0"           # random rotation about the vertical axis
 
 # Environment Setup
 
 def add_object(spec, name):
-    """Add one free-moving object from pa.OBJECT_SPECS, resting on the table."""
-    cfg = pa.OBJECT_SPECS[name]
-    body = spec.worldbody.add_body(name=name, pos=[cfg["xy"][0], cfg["xy"][1], pa.object_rest_z(name)])
-    body.add_joint(name=name + "_joint", type=mujoco.mjtJoint.mjJNT_FREE, damping=cfg["damping"])
-    if cfg["shape"] == "box":
-        shape = mujoco.mjtGeom.mjGEOM_BOX
-        size = list(cfg["half"])
-    else:
-        shape = mujoco.mjtGeom.mjGEOM_SPHERE
-        size = [cfg["half"][0], 0, 0]
-    body.add_geom(name=name + "_geom", type=shape, size=size, rgba=list(cfg["rgba"]),
-                  mass=cfg["mass"], friction=list(cfg["friction"]))
+    """Add one catalog object (multi-geom, free-moving). It starts parked off to the side."""
+    objs.add_to_spec(spec, name)
 
 
 def build_scene():
-    """Build ALOHA + table + bin + objects. Returns (model, data, home_ctrl)."""
-    spec = mm.get("aloha").spec("aloha") # the robot we are using
+    """Build ALOHA + table + bin + objects + overhead camera. Returns (model, data, home_ctrl)."""
+    spec = mm.get("aloha").spec("aloha")  # the robot we are using
 
-    # Save the robot's neutral pose, then remove the keyframe 
+    # Save the robot's neutral pose, then remove the keyframe
     home_ctrl = np.array(spec.keys[0].ctrl, dtype=float)
     for key in list(spec.keys):
         spec.delete(key)
@@ -78,8 +76,10 @@ def build_scene():
                        euler=[0, 0, np.degrees(angle) + 90], rgba=[0.1, 0.4, 0.2, 1],
                        contype=0, conaffinity=0)
 
-    for name in pa.ACTIVE_OBJECTS:
+    for name in pa.OBJECT_SPECS:          # the whole catalog is built in; reset/spawn picks what is on the table
         add_object(spec, name)
+
+    vis.add_camera(world)     # the robot's "eyes"
 
     model = spec.compile()
     data = mujoco.MjData(model)
@@ -97,16 +97,186 @@ def reset_arms(model, data, amap):
     data.qvel[:] = 0
 
 
-def reset_objects(model, data):
-    """Move every object back to its start position."""
+# World setup: random object layout (this is the simulator's business; the robot never sees it)
+
+def _reachable(sim, name, xy):
+    """Can some arm plan both a push and a grab for an object at xy?"""
+    positions = {name: np.array([xy[0], xy[1], pa.object_rest_z(name)])}
+    for kind in ["push", "grab"]:
+        skill = {"skill": kind, "object": name, "arm": None, "follow": 0.0, "attempt": 0}
+        plan, _ = pa.plan_skill(sim["model"], sim["scratch"], sim["amap"], skill, positions,
+                                sim["amap"]["home"].copy())
+        if plan is None or plan["approximate"]:
+            return False
+    return True
+
+
+def sample_xy(sim, name, others):
+    """A random table spot for `name`: outside the bin, apart from `others` {name: xy}, reachable. None if not found."""
+    rng = sim["rng"]
+    radius = pa.OBJECT_SPECS[name]["radius"]
+    for attempt in range(60):
+        xy = np.array([rng.uniform(*pa.SPAWN_X),
+                       pa.TABLE_CENTER_XY[1] + rng.uniform(*pa.SPAWN_DY)])
+        if pa.dist_to_bin(xy) < pa.BIN_RADIUS + radius + pa.MIN_BIN_GAP:
+            continue
+        crowded = False
+        for other, other_xy in others.items():
+            gap = radius + pa.OBJECT_SPECS[other]["radius"] + pa.MIN_OBJ_GAP
+            if np.linalg.norm(xy - other_xy) < gap:
+                crowded = True
+        if crowded:
+            continue
+        if _reachable(sim, name, xy):
+            return xy
+    return None
+
+
+def choose_active(sim):
+    """Pick a random handful of catalog objects (MIN_OBJECTS..MAX_OBJECTS) to put on the table."""
+    names = list(pa.OBJECT_SPECS)
+    high = min(MAX_OBJECTS, len(names))
+    low = min(MIN_OBJECTS, high)
+    count = int(sim["rng"].integers(low, high + 1))
+    picked = sim["rng"].choice(len(names), size=count, replace=False)
+    return [names[i] for i in picked]
+
+
+def sample_layout(sim, names):
+    """Random start positions for `names`. Objects that cannot be placed are left out (and reported)."""
+    layout = {}
+    for name in names:
+        xy = sample_xy(sim, name, layout)
+        if xy is None:
+            print("[World] no free reachable spot for " + name + "; leaving it out this round")
+            continue
+        layout[name] = xy
+    return layout
+
+
+def random_yaw(sim):
+    return float(sim["rng"].uniform(-np.pi, np.pi)) if RANDOM_YAW else 0.0
+
+
+def place_object(sim, name, xy, yaw=0.0):
+    """Teleport a catalog object to (x, y) on the table, resting, rotated by yaw about z."""
+    model, data = sim["model"], sim["data"]
+    joint = model.joint(name + "_joint")
+    start = joint.qposadr[0]
+    data.qpos[start:start + 7] = [xy[0], xy[1], pa.object_rest_z(name),
+                                  np.cos(yaw / 2.0), 0, 0, np.sin(yaw / 2.0)]
+    start = joint.dofadr[0]
+    data.qvel[start:start + 6] = 0
+
+
+def park_object(sim, name):
+    """Move a catalog object to its spot in the parking area (it is then not part of the scene)."""
+    model, data = sim["model"], sim["data"]
+    joint = model.joint(name + "_joint")
+    start = joint.qposadr[0]
+    data.qpos[start:start + 7] = objs.parking_pos(name) + [1, 0, 0, 0]
+    start = joint.dofadr[0]
+    data.qvel[start:start + 6] = 0
+
+
+def sync_belief(sim):
+    """Make the robot's belief match pa.ACTIVE_OBJECTS: new objects start unseen, removed ones vanish."""
+    old_belief, old_visible = sim["belief"], sim["visible"]
+    names = list(pa.ACTIVE_OBJECTS)
+    sim["belief"] = {n: (old_belief[n] if n in old_belief else vis.NOT_VISIBLE.copy()) for n in names}
+    sim["visible"] = {n: old_visible.get(n, False) for n in names}
+    sim["belief_stale"] = True
+
+
+def spawn_object(sim, name, xy=None, yaw=None):
+    """Bring a catalog object onto the table while the sim is running. Returns True on success.
+
+    xy=None picks a random free, reachable spot. Call it only while the sim is idle (the typed
+    `spawn` command does this)."""
+    if name not in pa.OBJECT_SPECS:
+        print("[World] unknown object " + str(name) + ". Catalog: " + ", ".join(pa.OBJECT_SPECS))
+        return False
+    if name in pa.ACTIVE_OBJECTS:
+        print("[World] " + name + " is already on the table")
+        return False
+    if xy is None:
+        truth = pa.read_positions(sim["data"], pa.ACTIVE_OBJECTS)
+        others = {n: p[:2] for n, p in truth.items() if pa.on_table(p)}
+        xy = sample_xy(sim, name, others)
+        if xy is None:
+            print("[World] no free reachable spot for " + name)
+            return False
+    place_object(sim, name, xy, random_yaw(sim) if yaw is None else yaw)
+    pa.ACTIVE_OBJECTS.append(name)
+    mujoco.mj_forward(sim["model"], sim["data"])
+    sync_belief(sim)
+    print("[World] spawned " + name + " at (" + format(xy[0], ".3f") + ", " + format(xy[1], ".3f") + ")")
+    return True
+
+
+def despawn_object(sim, name):
+    """Remove an object from the table (back to the parking area)."""
+    if name not in pa.ACTIVE_OBJECTS:
+        print("[World] " + str(name) + " is not on the table")
+        return False
+    park_object(sim, name)
+    pa.ACTIVE_OBJECTS.remove(name)
+    for arm, held in list(sim["grasped"].items()):
+        if held == name:
+            sim["grasped"].pop(arm)
+    mujoco.mj_forward(sim["model"], sim["data"])
+    sync_belief(sim)
+    print("[World] removed " + name)
+    return True
+
+
+def handle_spawn(sim, text, remove=False):
+    """Typed `spawn mug` / `spawn 3` / `spawn` (one random) and `despawn mug`."""
+    words = [pa.SYNONYMS.get(w, w) for w in text.lower().replace("_", " ").split()]
+    pool = list(pa.OBJECT_SPECS)
+    wanted = pa.match_objects(words, pool)
+    if remove:
+        for name in (wanted or list(pa.ACTIVE_OBJECTS) if "all" in words else wanted):
+            despawn_object(sim, name)
+        return
+    if not wanted:
+        inactive = [n for n in pool if n not in pa.ACTIVE_OBJECTS]
+        count = next((int(w) for w in words if w.isdigit()), 1)
+        order = sim["rng"].permutation(len(inactive))
+        wanted = [inactive[i] for i in order[:count]]
+        if not wanted:
+            print("[World] every catalog object is already on the table")
+    for name in wanted:
+        spawn_object(sim, name)
+
+
+def reset_objects(sim, randomize=True):
+    """Clear the table, then put a random handful of catalog objects on it (and forget what the robot saw)."""
+    for name in pa.OBJECT_SPECS:
+        park_object(sim, name)
+
+    if randomize:
+        pa.ACTIVE_OBJECTS[:] = choose_active(sim)
+        layout = sample_layout(sim, list(pa.ACTIVE_OBJECTS))
+        yaws = {n: random_yaw(sim) for n in layout}
+    else:
+        layout = {n: np.array(xy, dtype=float) for n, xy in objs.DEFAULT_LAYOUT.items()}
+        yaws = {n: 0.0 for n in layout}
+    if len(layout) == 0:                                   # never leave the table empty
+        layout = {n: np.array(xy, dtype=float) for n, xy in objs.DEFAULT_LAYOUT.items()}
+        yaws = {n: 0.0 for n in layout}
+    pa.ACTIVE_OBJECTS[:] = list(layout)
+
     for name in pa.ACTIVE_OBJECTS:
-        joint = model.joint(name + "_joint")
-        xy = pa.OBJECT_SPECS[name]["xy"]
-        start = joint.qposadr[0]
-        data.qpos[start:start + 7] = [xy[0], xy[1], pa.object_rest_z(name), 1, 0, 0, 0]
-        start = joint.dofadr[0]
-        data.qvel[start:start + 6] = 0
-    mujoco.mj_forward(model, data)
+        place_object(sim, name, layout[name], yaws[name])
+    mujoco.mj_forward(sim["model"], sim["data"])
+    sim["belief"], sim["visible"] = {}, {}
+    sync_belief(sim)
+    sim["grasped"].clear()
+    print("[World] objects placed " + ("randomly" if randomize else "at default positions") +
+          " (hidden from the robot): " +
+          ", ".join(n + " (" + format(layout[n][0], ".3f") + ", " + format(layout[n][1], ".3f") + ")"
+                    for n in pa.ACTIVE_OBJECTS))
 
 
 # Terminal input (runs in a background thread)
@@ -130,12 +300,25 @@ def show_prompt():
 # Running skills
 def make_sim(model, data, amap):
     """All the changing state of the program, in one dictionary."""
+    cam_info = None
+    renderer = None
+    vision_on = False
+    if vis.BACKEND != "off":
+        try:
+            cam_info = vis.make_camera_info(model)
+            renderer = vis.make_renderer(model)
+            vision_on = True
+        except Exception as exc:
+            print("[Vision] disabled, cannot initialize camera/renderer (" + str(exc) + "). "
+                  "Using ground-truth positions.")
+    names = list(pa.ACTIVE_OBJECTS)
     return {
         "model": model,
         "data": data,
         "amap": amap,
         "scratch": mujoco.MjData(model),   # separate data object used by the IK solver
-        "mode": "idle",                    # "idle", "moving" or "settling"
+        "rng": np.random.default_rng(int(SEED) if SEED is not None else None),
+        "mode": "idle",                    # "idle", "moving", "settling" or "perceiving"
         "skills": [],                      # skills waiting to run
         "targets": [],                     # objects we will check at the end
         "retries": 0,
@@ -146,11 +329,46 @@ def make_sim(model, data, amap):
         "reset_when_done": False,
         "settle_left": 0.0,
         "quit": False,
+        # perception (procedural state)
+        "cam_info": cam_info,
+        "renderer": renderer,
+        "vision_on": vision_on,
+        "belief": {n: vis.NOT_VISIBLE.copy() for n in names},   # where the robot thinks objects are
+        "visible": {n: False for n in names},
+        "belief_stale": True,              # True after anything moved: the picture is out of date
+        "perception_done": None,
+        "perception_result": None,
+        "after_perception": None,
+        "last_image": None,
+        "grasped": {},                     # {arm: object} what each arm last tried to pick up
+        "grip_latch": {}, 
     }
 
 
+def submit_skills(sim, skills, check_targets=True):
+    """Queue a list of skill dicts and start running them.
+
+    check_targets=True  -> after the skills finish, look again and verify pushed objects are in the
+                           bin, automatically re-pushing (the classic behaviour).
+    check_targets=False -> no automatic check (used by the agent, which verifies by itself).
+    """
+    sim["skills"] = list(skills)
+    sim["targets"] = []
+    if check_targets:
+        for skill in skills:
+            if skill["skill"] == "push" and skill["object"] not in sim["targets"]:
+                sim["targets"].append(skill["object"])
+    sim["retries"] = 0
+    print("[Plan] " + str(len(skills)) + " skill(s) queued")
+    start_next_skill(sim)
+
+
+def submit_agent_skills(sim, skills):
+    submit_skills(sim, skills, check_targets=False)
+
+
 def submit_prompt(sim, text):
-    """Parse a typed prompt (via Ollama first, with rule-based fallback) and start running it."""
+    """Typed command: look at the table first, then parse (Ollama, else rules) and run it."""
     text = text.strip()
     if text == "":
         show_prompt()
@@ -158,8 +376,19 @@ def submit_prompt(sim, text):
     if text.lower() in ["quit", "exit", "q"]:
         sim["quit"] = True
         return
+    if text.lower().split()[0] in ["spawn", "despawn"]:
+        handle_spawn(sim, text.split(None, 1)[1] if len(text.split()) > 1 else "",
+                     remove=text.lower().startswith("despawn"))
+        show_prompt()
+        return
+    if sim["vision_on"]:
+        vis.start_perception(sim, lambda s: handle_prompt(s, text))
+    else:
+        handle_prompt(sim, text)
 
-    positions = pa.read_positions(sim["data"], pa.ACTIVE_OBJECTS)
+
+def handle_prompt(sim, text):
+    positions = vis.believed_positions(sim)
     ollama_out = op.parse_prompt_ollama(text, positions)
     if ollama_out is not None:
         skills, notes = ollama_out
@@ -173,20 +402,19 @@ def submit_prompt(sim, text):
         show_prompt()
         return
 
-    sim["skills"] = skills
-    sim["targets"] = []
-    for skill in skills:
-        if skill["skill"] == "push" and skill["object"] not in sim["targets"]:
-            sim["targets"].append(skill["object"])
-    sim["retries"] = 0
-    print("[Plan] " + str(len(skills)) + " skill(s) queued")
-    start_next_skill(sim)
+    submit_skills(sim, skills)
+
 
 def start_next_skill(sim):
     """Plan the next skill in the queue and start playing it. If none are left, start settling."""
     while len(sim["skills"]) > 0:
-        skill = sim["skills"].pop(0)
-        positions = pa.read_positions(sim["data"], pa.ACTIVE_OBJECTS)
+        skill = sim["skills"][0]
+        # Skills that need object positions get a fresh look first if anything moved since the last one.
+        if sim["vision_on"] and sim["belief_stale"] and skill["skill"] in ["push", "grab", "sweep"]:
+            vis.start_perception(sim, start_next_skill)
+            return
+        sim["skills"].pop(0)
+        positions = vis.believed_positions(sim)
         plan, messages = pa.plan_skill(sim["model"], sim["scratch"], sim["amap"], skill, positions,
                                        sim["data"].ctrl.copy())
         for message in messages:
@@ -194,6 +422,12 @@ def start_next_skill(sim):
         if plan is None:
             continue
         print("[Exec] " + plan["description"])
+        if skill["skill"] == "grab":
+            sim["grasped"][plan["arm"]] = skill["object"]
+        elif skill["skill"] == "drop":
+            sim["grasped"].pop(plan["arm"], None)
+        elif skill["skill"] == "reset":
+            sim["grasped"].clear()
         sim["keyframes"] = list(plan["keyframes"])
         sim["current"] = sim["keyframes"].pop(0)
         sim["start_ctrl"] = sim["data"].ctrl.copy()
@@ -207,7 +441,7 @@ def start_next_skill(sim):
 
 def interpolate(start, keyframe, alpha):
     """Control vector at progress alpha (0..1) of a keyframe, using cosine easing."""
-    u = 0.5 - 0.5 * np.cos(np.pi * alpha)# smooth 0 -> 1 with zero speed at both ends
+    u = 0.5 - 0.5 * np.cos(np.pi * alpha)  # smooth 0 -> 1 with zero speed at both ends
     points = [start] + keyframe["via"] + [keyframe["ctrl"]]
     if len(points) == 2:
         return points[0] + (points[1] - points[0]) * u
@@ -216,6 +450,15 @@ def interpolate(start, keyframe, alpha):
     i = min(int(s), len(points) - 2)
     return points[i] + (points[i + 1] - points[i]) * (s - i)
 
+def hold_gripper_in_place(sim, side):
+    """Freeze the gripper at its current width (called when the arm reaches the bin)."""
+    arm = sim["amap"][side]
+    a = arm["grip_act"]
+    lo = sim["amap"]["lo"][a]
+    finger = float(sim["data"].qpos[arm["grip_qpos_adr"]])
+    cmd = max(lo, finger - pa.GRIP_LATCH_MARGIN)
+    sim["grip_latch"][side] = cmd
+    sim["data"].ctrl[a] = cmd       # write it now: nothing updates ctrl while the sim is idle
 
 def step_motion(sim):
     """Called once per physics step while moving: set data.ctrl for this step."""
@@ -226,29 +469,37 @@ def step_motion(sim):
     ctrl = interpolate(sim["start_ctrl"], keyframe, alpha)
     sim["data"].ctrl[:] = pa.clamp_ctrl(sim["amap"], ctrl)
 
-    if alpha >= 1.0: # keyframe finished
+    if alpha >= 1.0:  # keyframe finished
         sim["start_ctrl"] = keyframe["ctrl"].copy()
         sim["t"] = 0.0
+        if keyframe["label"].endswith("carry to bin"):
+            hold_gripper_in_place(sim, keyframe["label"].split(":")[0])
         if len(sim["keyframes"]) > 0:
             sim["current"] = sim["keyframes"].pop(0)
+        
         else:
             sim["current"] = None
+            sim["belief_stale"] = True      # something moved: what we last saw is out of date
             if sim["reset_when_done"]:
-                reset_objects(sim["model"], sim["data"])
+                reset_objects(sim, RANDOMIZE)
                 sim["reset_when_done"] = False
                 sim["targets"] = []
             start_next_skill(sim)
 
 
-def check_and_replan(sim):
-    """Check whether the target objects are in the bin; if not, plan again (up to MAX_AUTO_RETRIES)."""
-    positions = pa.read_positions(sim["data"], pa.ACTIVE_OBJECTS)
+def check_and_replan(sim, fresh=False):
+    """Look at the table; if target objects are not in the bin, plan again (up to MAX_AUTO_RETRIES)."""
+    if sim["vision_on"] and len(sim["targets"]) > 0 and not fresh:
+        vis.start_perception(sim, lambda s: check_and_replan(s, fresh=True))
+        return
+
+    positions = vis.believed_positions(sim)
     lines = []
     missing = []
     for name in sim["targets"]:
         distance = pa.dist_to_bin(positions[name])
         if not pa.on_table(positions[name]):
-            lines.append(name + ": OFF TABLE")
+            lines.append(name + ": NOT SEEN" if sim["vision_on"] else name + ": OFF TABLE")
         elif distance <= pa.BIN_RADIUS:
             lines.append(name + ": IN BIN (" + format(distance, ".3f") + " m)")
         else:
@@ -286,6 +537,9 @@ def update(sim):
         sim["settle_left"] = sim["settle_left"] - sim["model"].opt.timestep
         if sim["settle_left"] <= 0:
             check_and_replan(sim)
+    elif sim["mode"] == "perceiving":
+        if sim["perception_done"] is not None and sim["perception_done"].is_set():
+            vis.finish_perception(sim)
 
 
 # Main program
@@ -294,19 +548,30 @@ def make_simulation():
     model, data, home_ctrl = build_scene()
     amap = pa.build_actuator_map(model, home_ctrl)
     reset_arms(model, data, amap)
-    reset_objects(model, data)
-    return model, data, make_sim(model, data, amap)
+    sim = make_sim(model, data, amap)
+    reset_objects(sim, RANDOMIZE)
+    return model, data, sim
+
+
+def start_agent(bridge, task):
+    bridge["agent_running"] = True
+    print("[Agent] task: " + task)
+    threading.Thread(target=ag.run_agent, args=(task, bridge), daemon=True).start()
 
 
 def run_with_viewer():
     model, data, sim = make_simulation()
+    bridge = ag.make_bridge()
     lines = start_input_thread()
     dt = model.opt.timestep
-    steps_per_frame = max(1, round(1.0 / 60.0 / dt))# about 60 screen updates per second
+    steps_per_frame = max(1, round(1.0 / 60.0 / dt))  # about 60 screen updates per second
 
-    print("ALOHA tidy sim ready. Try: push red block | sweep left | sweep right | tidy everything | "
-          "reset | quit")
-    with mujoco.viewer.launch_passive(model, data) as viewer:
+    print("ALOHA tidy sim ready (vision: " + (vis.BACKEND if sim["vision_on"] else "off") + ").\n"
+          "  Commands: push red block | sweep left | tidy everything | grab blue ball | drop | "
+          "return | reset | quit\n"
+          "  Agent:    task <anything>   e.g. 'task put both objects in the bin'\n"
+          "  World:    spawn [name|count] | despawn <name|all>   e.g. 'spawn mug', 'spawn 2'")
+    with mujoco.viewer.launch_passive(model, data, show_left_ui=False, show_right_ui=False) as viewer:
         viewer.cam.lookat[:] = [0.0, -0.02, 0.28]
         viewer.cam.distance = 1.3
         viewer.cam.azimuth = 90
@@ -316,12 +581,19 @@ def run_with_viewer():
         while viewer.is_running() and not sim["quit"]:
             frame_start = time.perf_counter()
 
-            if sim["mode"] == "idle": # take a new command only when not busy
+            # Take a new command only when the sim and the agent are both free.
+            if sim["mode"] == "idle" and not bridge["agent_running"]:
                 try:
                     text = lines.get_nowait()
-                    submit_prompt(sim, text)
+                    if text.lower().startswith("task "):
+                        start_agent(bridge, text[5:].strip())
+                    else:
+                        submit_prompt(sim, text)
                 except queue.Empty:
                     pass
+
+            # Serve requests coming from the agent thread.
+            ag.pump_bridge(bridge, sim, submit_agent_skills)
 
             for i in range(steps_per_frame):
                 update(sim)
@@ -334,18 +606,22 @@ def run_with_viewer():
 
 
 def run_headless(commands):
-    """Run commands without a viewer (handy for testing)."""
+    """Run commands without a viewer (handy for testing). Agent tasks are not supported here."""
     model, data, sim = make_simulation()
     for command in commands:
         print(PROMPT + command)
         submit_prompt(sim, command)
         start_time = data.time
         while sim["mode"] != "idle" and data.time - start_time < 120:
+            if sim["mode"] == "perceiving":      # wait for the vision model without burning sim time
+                time.sleep(0.005)
+                update(sim)
+                continue
             update(sim)
             mujoco.mj_step(model, data)
-        positions = pa.read_positions(data, pa.ACTIVE_OBJECTS)
-        for name in positions:
-            print("   " + name + " at " + str(np.round(positions[name], 3)))
+        truth = pa.read_positions(data, pa.ACTIVE_OBJECTS)
+        for name in truth:
+            print("   " + name + " (true position) at " + str(np.round(truth[name], 3)))
 
 
 if __name__ == "__main__":

@@ -6,22 +6,22 @@ TABLE_CENTER_XY = np.array([0.0, -0.019])
 TABLE_TOP_Z = 0.24
 TABLE_HALF_XY = (0.24, 0.30)
 TABLE_THICKNESS = 0.04
-
+GRASP_LIFT_DZ = 0.08      # height lifted above object center during carry
+GRASP_CLEAR_DZ = 0.02     # small clearance above grasp center on approach
 BIN_CENTER_XY = np.array([0.0, -0.019])
-BIN_RADIUS = 0.07 # an object is "in the bin" if its centre is within this distance
+BIN_RADIUS = 0.14  # an object is "in the bin" if its centre is within this distance
 
-# Objects
-OBJECT_SPECS = {
-    "red_block": {"shape": "box", "half": (0.025, 0.025, 0.025), "rgba": (0.85, 0.10, 0.10, 1),
-                  "mass": 0.08, "xy": (-0.14, 0.03), "radius": 0.025,
-                  "friction": (0.8, 0.005, 0.0001), "damping": 0.3},
-    "blue_ball": {"shape": "sphere", "half": (0.03,), "rgba": (0.15, 0.30, 0.90, 1),
-                  "mass": 0.06, "xy": (0.14, -0.10), "radius": 0.03,
-                  "friction": (0.8, 0.02, 0.02), "damping": 0.6},
-    "green_box": {"shape": "box", "half": (0.035, 0.025, 0.025), "rgba": (0.10, 0.70, 0.25, 1),
-                  "mass": 0.10, "xy": (-0.11, -0.12), "radius": 0.035,
-                  "friction": (0.8, 0.005, 0.0001), "damping": 0.3},
-}
+# Random start layout (used by main.reset_objects)
+SPAWN_X = (-0.20, 0.20)    # object x range (m)
+SPAWN_DY = (-0.20, 0.20)   # object y range, relative to the table centre (m)
+MIN_BIN_GAP = 0.04         # free space between an object's edge and the bin edge at the start
+MIN_OBJ_GAP = 0.04         # free space between two objects at the start
+HOLD_WIDTH = 0.008         # finger opened this much wider than commanded => something is held
+GRIP_LATCH_MARGIN = 0.0
+
+# Objects: the full catalog lives in objects.py. ACTIVE_OBJECTS is the subset currently on the table;
+# it is changed IN PLACE (ACTIVE_OBJECTS[:] = ...) by main.reset_objects / spawn_object / despawn_object.
+from objects import OBJECT_SPECS
 ACTIVE_OBJECTS = ["red_block", "blue_ball"]
 
 # Planner settings
@@ -44,13 +44,8 @@ SYNONYMS = {"cube": "block", "box": "block", "sphere": "ball"}
 
 
 def object_rest_z(name):
-    """Centre height of an object sitting on the table."""
-    cfg = OBJECT_SPECS[name]
-    if cfg["shape"] == "box":
-        half_z = cfg["half"][2]
-    else:
-        half_z = cfg["half"][0]
-    return TABLE_TOP_Z + half_z + 0.001
+    """Centre height of an object sitting on the table (body origin is at mid-height)."""
+    return TABLE_TOP_Z + OBJECT_SPECS[name]["height"] / 2 + 0.001
 
 
 # Actuator map
@@ -81,6 +76,7 @@ def build_actuator_map(model, home_ctrl):
         grip_act = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, side + "/gripper")
         act_ids = np.array(act_ids)
         joint_ids = model.actuator_trnid[act_ids, 0]
+        grip_joint = model.actuator_trnid[grip_act, 0]
 
         # End effector: gripper_link, or wrist_link if that does not exist.
         ee_body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, side + "/gripper_link")
@@ -94,6 +90,7 @@ def build_actuator_map(model, home_ctrl):
             "side": side,
             "act_ids": act_ids,
             "grip_act": grip_act,
+            "grip_qpos_adr": int(model.jnt_qposadr[grip_joint]),
             "qpos_adr": model.jnt_qposadr[joint_ids],
             "dof_adr": model.jnt_dofadr[joint_ids],
             # joint limits, also limited by the actuator control range
@@ -133,7 +130,44 @@ def on_table(pos):
     return pos[2] > TABLE_TOP_Z - 0.03
 
 
-# Prompt parsing
+def fingertip(data, arm):
+    """World position of an arm's fingertip, from the robot's own joint state (proprioception)."""
+    rotation = data.xmat[arm["ee_body"]].reshape(3, 3)
+    return data.xpos[arm["ee_body"]] + rotation @ arm["tip_local"]
+
+
+def gripper_holding(data, amap, side):
+    """True if the gripper is commanded closed but the fingers are held apart by something.
+
+    This uses only the robot's own sensors (finger position vs. command), not object positions.
+    """
+    arm = amap[side]
+    cmd = float(data.ctrl[arm["grip_act"]])
+    mid = 0.5 * (amap["lo"][arm["grip_act"]] + amap["hi"][arm["grip_act"]])
+    if cmd >= mid:
+        return False                                    # commanded open
+    return float(data.qpos[arm["grip_qpos_adr"]]) > cmd + HOLD_WIDTH
+
+
+def held_objects(data, amap, grasped):
+    """{side: object name} for every arm that is holding something.
+
+    `grasped` is {side: name} of what each arm last tried to grab; "unknown object" if none.
+    """
+    held = {}
+    for side in SIDES:
+        if gripper_holding(data, amap, side):
+            held[side] = grasped.get(side, "unknown object")
+    return held
+
+
+def arm_displacement(amap, side, ctrl):
+    """How far an arm's joints are from home (larger = the arm that has been moved)."""
+    arm = amap[side]
+    return float(np.max(np.abs(ctrl[arm["act_ids"]] - arm["home_q"])))
+
+
+# Prompt parsing (rule-based fallback)
 def has_word(words, options):
     """True if any of the options appears in the list of words."""
     for option in options:
@@ -166,9 +200,21 @@ def make_push(name, arm, follow):
     return {"skill": "push", "object": name, "arm": arm, "follow": follow, "attempt": 0}
 
 
+def make_grab(name, arm, follow):
+    return {"skill": "grab", "object": name, "arm": arm, "follow": follow, "attempt": 0}
+
+
 def sort_by_bin_distance(names, positions):
     """Nearest-to-bin first."""
     return sorted(names, key=lambda n: dist_to_bin(positions[n]))
+
+
+def side_from_words(words):
+    if "left" in words:
+        return "left"
+    if "right" in words:
+        return "right"
+    return None
 
 
 def parse_prompt(text, positions):
@@ -176,7 +222,10 @@ def parse_prompt(text, positions):
 
     Skill dicts look like:
       {"skill": "push", "object": name, "arm": None / "left" / "right", "follow": 0.0, "attempt": 0}
+      {"skill": "grab", "object": name, "arm": None / "left" / "right", "follow": 0.0, "attempt": 0}
       {"skill": "sweep", "side": "left" / "right"}     (empty sweep stroke)
+      {"skill": "drop", "arm": None / "left" / "right"}
+      {"skill": "return", "arm": None / "left" / "right"}
       {"skill": "reset"}
     "tidy everything" and "sweep <side>" are expanded using the current object positions.
     """
@@ -199,7 +248,7 @@ def parse_prompt(text, positions):
             words.append(SYNONYMS.get(w, w))
         objs = match_objects(words, names)
 
-        if has_word(words, ["reset", "restart", "home"]):
+        if has_word(words, ["reset", "restart"]):
             skills.append({"skill": "reset"})
             last_verb = "reset"
             continue
@@ -214,11 +263,17 @@ def parse_prompt(text, positions):
             verb = "push"
         elif has_word(words, ["tidy", "clean", "clear"]):
             verb = "push"
+        elif has_word(words, ["grab", "pick", "take"]):
+            verb = "grab"
+        elif has_word(words, ["drop", "release", "let"]):
+            verb = "drop"
+        elif has_word(words, ["return", "back", "home", "reposition"]):
+            verb = "return"
         elif len(objs) > 0 and last_verb in ["push", "sweep", "tidy"]:
             verb = "push"       # e.g. "push red block and blue ball"
         if verb is None:
             notes.append("Didn't understand '" + clause + "'. Try: push red block | sweep left | "
-                         "sweep right | tidy everything | reset")
+                         "tidy everything | grab blue ball | drop | return | reset")
             continue
         last_verb = verb
 
@@ -233,11 +288,7 @@ def parse_prompt(text, positions):
                 skills.append(make_push(n, None, 0.0))
 
         elif verb == "sweep":
-            side = None
-            if "left" in words:
-                side = "left"
-            elif "right" in words:
-                side = "right"
+            side = side_from_words(words)
             if len(objs) > 0:
                 for n in objs:
                     if not in_bin(positions[n]):
@@ -257,7 +308,7 @@ def parse_prompt(text, positions):
                 for n in sort_by_bin_distance(mine, positions):
                     skills.append(make_push(n, side, 0.03))
 
-        else:  # push
+        elif verb == "push":
             if len(objs) == 0:
                 loose = []
                 for n in names:
@@ -273,6 +324,32 @@ def parse_prompt(text, positions):
                     notes.append(n + " is already in the bin.")
                 else:
                     skills.append(make_push(n, None, 0.0))
+
+        elif verb == "grab":
+            side = side_from_words(words)
+            if len(objs) == 0 and side is not None:
+                # "grab left": take the loose objects on that arm's half of the table
+                for n in names:
+                    left_half = positions[n][0] < TABLE_CENTER_XY[0]
+                    if (side == "left") == left_half and on_table(positions[n]) and not in_bin(positions[n]):
+                        objs.append(n)
+            if len(objs) == 0:
+                notes.append("Grab which object? Known objects: " + ", ".join(names))
+                continue
+            for n in sort_by_bin_distance(objs, positions):
+                if not on_table(positions[n]):
+                    notes.append(n + " is not on the table.")
+                elif in_bin(positions[n]):
+                    notes.append(n + " is already in the bin.")
+                else:
+                    skills.append(make_grab(n, side, 0.0))
+
+        elif verb == "drop":
+            skills.append({"skill": "drop", "arm": side_from_words(words)})
+
+        elif verb == "return":
+            skills.append({"skill": "return", "arm": side_from_words(words)})
+
     return skills, notes
 
 
@@ -304,7 +381,7 @@ def solve_ik(model, scratch, arm, target, q_seed):
         mujoco.mj_comPos(model, scratch)
 
         rotation = scratch.xmat[arm["ee_body"]].reshape(3, 3)
-        r = rotation @ arm["tip_local"]                       # link origin -> fingertip (world frame)
+        r = rotation @ arm["tip_local"]
         tip = scratch.xpos[arm["ee_body"]] + r
         pos_error = target - tip
         error = float(np.linalg.norm(pos_error))
@@ -339,9 +416,6 @@ def solve_ik(model, scratch, arm, target, q_seed):
     return q, error
 
 
-# ----------------------------------------------------------------------------------------
-# Keyframe planning
-# ----------------------------------------------------------------------------------------
 def make_keyframe(ctrl, duration, label, via=None):
     """A keyframe: reach `ctrl` in `duration` seconds, optionally passing through `via` poses."""
     if via is None:
@@ -445,6 +519,109 @@ def plan_push_for_arm(model, scratch, amap, arm, p_obj, r_obj, follow, attempt, 
     return best
 
 
+def plan_grab_for_arm(model, scratch, amap, arm, p_obj, r_obj, follow, attempt, start_ctrl, target_xy):
+    """Plan pre-grasp -> descend -> close -> lift -> carry above the bin.
+
+    The gripper stays closed at the end. Use a "drop" skill to release the object and a "return"
+    skill to send the arm home. (To make grab a single atomic action, append a release keyframe and
+    a retract keyframe here.)
+    """
+    grip_open = amap["hi"][arm["grip_act"]]
+    grip_closed = amap["lo"][arm["grip_act"]]
+
+    xy = p_obj[:2]
+    grasp_z = max(TABLE_TOP_Z + 0.015, float(p_obj[2]))
+    hover_tip = np.array([xy[0], xy[1], grasp_z + HOVER_DZ])
+    grasp_tip = np.array([xy[0], xy[1], grasp_z])
+    lift_tip = np.array([xy[0], xy[1], grasp_z + GRASP_LIFT_DZ])
+    drop_hover_tip = np.array([target_xy[0], target_xy[1], grasp_z + GRASP_LIFT_DZ + GRASP_CLEAR_DZ])
+
+    q_hover, err1 = solve_ik(model, scratch, arm, hover_tip, arm["home_q"])
+    q_grasp, err2 = solve_ik(model, scratch, arm, grasp_tip, q_hover)
+    q_lift, err3 = solve_ik(model, scratch, arm, lift_tip, q_grasp)
+    q_drop_hover, err4 = solve_ik(model, scratch, arm, drop_hover_tip, q_lift)
+
+    worst = max(err1, err2, err3, err4)
+    carry_time = max(1.2, float(np.linalg.norm(target_xy - xy)) / 0.08)
+
+    keyframes = [
+        make_keyframe(make_ctrl(amap, start_ctrl, arm, q_hover, grip_open),
+                      duration_for(arm["home_q"], q_hover, 0.8, 0.8), arm["side"] + ": pre-grasp"),
+        make_keyframe(make_ctrl(amap, start_ctrl, arm, q_grasp, grip_open), 0.7,
+                      arm["side"] + ": descend"),
+        make_keyframe(make_ctrl(amap, start_ctrl, arm, q_grasp, grip_closed), 0.5,
+                      arm["side"] + ": close gripper"),
+        make_keyframe(make_ctrl(amap, start_ctrl, arm, q_lift, grip_closed), 0.7,
+                      arm["side"] + ": lift"),
+        make_keyframe(make_ctrl(amap, start_ctrl, arm, q_drop_hover, grip_closed), carry_time,
+                      arm["side"] + ": carry to bin"),
+    ]
+
+    return {
+        "keyframes": keyframes,
+        "arm": arm["side"],
+        "max_err": worst,
+        "approximate": worst > REACH_TOL,
+        "reset_objects": False,
+        "description": "",
+    }
+
+
+def gripper_is_closed(amap, arm, ctrl):
+    mid = 0.5 * (amap["lo"][arm["grip_act"]] + amap["hi"][arm["grip_act"]])
+    return float(ctrl[arm["grip_act"]]) < mid
+
+
+def plan_drop_for_arm(amap, arm, start_ctrl):
+    """Open the gripper in place (releases whatever it holds)."""
+    grip_open = amap["hi"][arm["grip_act"]]
+    hold_q = start_ctrl[arm["act_ids"]].copy()
+
+    keyframes = [
+        make_keyframe(make_ctrl(amap, start_ctrl, arm, hold_q, grip_open), 0.5, arm["side"] + ": open gripper"),
+        make_keyframe(make_ctrl(amap, start_ctrl, arm, hold_q, grip_open), 1.4, arm["side"] + ": hold open"),
+    ]
+
+    return {
+        "keyframes": keyframes,
+        "arm": arm["side"],
+        "max_err": 0.0,
+        "approximate": False,
+        "reset_objects": False,
+        "description": "drop/release with " + arm["side"] + " arm",
+    }
+
+
+def plan_return_for_arm(amap, start_ctrl, side=None):
+    """Return one arm (or both arms if side is None) back to home."""
+    home_ctrl = start_ctrl.copy()
+    sides_to_move = [side] if side in SIDES else SIDES
+    max_delta = 0.0
+
+    for s in sides_to_move:
+        arm = amap[s]
+        q_now = start_ctrl[arm["act_ids"]]
+        delta = float(np.max(np.abs(arm["home_q"] - q_now)))
+        if delta > max_delta:
+            max_delta = delta
+        home_ctrl[arm["act_ids"]] = arm["home_q"]
+        home_ctrl[arm["grip_act"]] = amap["home"][arm["grip_act"]]
+
+    target_ctrl = clamp_ctrl(amap, home_ctrl)
+    dur = max(0.8, max_delta / 0.9)
+    label_side = side if side in SIDES else "both arms"
+    keyframes = [make_keyframe(target_ctrl, dur, "return: " + label_side)]
+
+    return {
+        "keyframes": keyframes,
+        "arm": side,
+        "max_err": 0.0,
+        "approximate": False,
+        "reset_objects": False,
+        "description": "return " + label_side + " to home",
+    }
+
+
 def plan_skill(model, scratch, amap, skill, positions, start_ctrl):
     """Turn one skill dict into a plan using the CURRENT object positions.
 
@@ -463,48 +640,56 @@ def plan_skill(model, scratch, amap, skill, positions, start_ctrl):
                 "reset_objects": True, "description": "reset"}
         return plan, messages
 
-    if kind == "sweep":                               # empty sweep: a push stroke with no object
-        if skill["side"] == "left":
-            sign = -1.0
-        else:
-            sign = 1.0
+    if kind == "drop":
+        side = skill.get("arm") or skill.get("side")
+        if side not in SIDES:
+            # No arm given: use the arm that is furthest from its home pose (the one carrying).
+            side = max(SIDES, key=lambda s: arm_displacement(amap, s, start_ctrl))
+        return plan_drop_for_arm(amap, amap[side], start_ctrl), messages
+
+    if kind == "return":
+        side = skill.get("arm") or skill.get("side")
+        return plan_return_for_arm(amap, start_ctrl, side=side if side in SIDES else None), messages
+
+    if kind == "sweep" and "object" not in skill:     # empty sweep: a push stroke with no object
+        side = skill.get("side", "left")
+        sign = -1.0 if side == "left" else 1.0
         p_obj = np.array([sign * 0.17, TABLE_CENTER_XY[1], 0.0])
-        r_obj = 0.0
-        follow = 0.0
-        attempt = 0
-        forced_arm = skill["side"]
-        name = "empty " + skill["side"] + " sweep"
+        r_obj, follow, attempt = 0.0, 0.0, 0
+        forced_arm = side
+        name = "empty " + side + " sweep"
         n_in_bin = 0
+        kind = "push"
     else:
+        if "object" not in skill:
+            return None, ["No target object specified for " + kind + "."]
         name = skill["object"]
+        if name not in positions:
+            return None, ["Unknown object " + str(name) + "."]
         if not on_table(positions[name]):
             return None, [name + " is not on the table any more."]
         p_obj = positions[name]
         r_obj = OBJECT_SPECS[name]["radius"]
-        follow = skill["follow"]
-        attempt = skill["attempt"]
-        forced_arm = skill["arm"]
-        n_in_bin = 0
-        for other in positions:
-            if other != name and in_bin(positions[other]):
-                n_in_bin = n_in_bin + 1
+        follow = skill.get("follow", 0.0)
+        attempt = skill.get("attempt", 0)
+        forced_arm = skill.get("arm") or skill.get("side")
+        n_in_bin = sum(1 for other in positions if other != name and in_bin(positions[other]))
+        if kind == "sweep":
+            kind = "push"
 
     target_xy = bin_slot(p_obj, n_in_bin)
-    if p_obj[0] < TABLE_CENTER_XY[0]:
-        preferred = "left"
-    else:
-        preferred = "right"
-
-    if forced_arm is not None:
-        candidates = [forced_arm]
-    else:
-        candidates = SIDES
+    preferred = "left" if p_obj[0] < TABLE_CENTER_XY[0] else "right"
+    candidates = [forced_arm] if forced_arm in SIDES else SIDES
 
     best_plan = None
     best_score = 999.0
     for side in candidates:
-        plan = plan_push_for_arm(model, scratch, amap, amap[side], p_obj, r_obj, follow, attempt,
-                                 start_ctrl, target_xy)
+        if kind == "grab":
+            plan = plan_grab_for_arm(model, scratch, amap, amap[side], p_obj, r_obj, follow, attempt,
+                                     start_ctrl, target_xy)
+        else:
+            plan = plan_push_for_arm(model, scratch, amap, amap[side], p_obj, r_obj, follow, attempt,
+                                     start_ctrl, target_xy)
         if plan is None:
             continue
         score = plan["max_err"]
@@ -515,12 +700,12 @@ def plan_skill(model, scratch, amap, skill, positions, start_ctrl):
             best_plan = plan
 
     if best_plan is None:
-        return None, ["Could not plan a push for " + name + "."]
+        return None, ["Could not plan a " + kind + " for " + name + "."]
     if best_plan["max_err"] > MAX_ACCEPT_ERR:
         return None, [name + ": neither arm can reach (IK error " +
                       str(round(best_plan["max_err"] * 100, 1)) + " cm)."]
     if best_plan["approximate"]:
         messages.append(name + ": the " + best_plan["arm"] + " arm only approximately reaches (IK error " +
                         str(round(best_plan["max_err"] * 100, 1)) + " cm).")
-    best_plan["description"] = skill["skill"] + " " + name + " with " + best_plan["arm"] + " arm"
+    best_plan["description"] = kind + " " + name + " with " + best_plan["arm"] + " arm"
     return best_plan, messages
